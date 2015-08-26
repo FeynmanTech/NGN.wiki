@@ -6,72 +6,83 @@ NGN programs are, by default, structured similarly to Lua programs. This can be 
 ## Internals
 NGN is not actually a full programming language - rather, it is an engine that can be used as the core for a programming language, with a sample set of rules, or framework, built around it. The stock framework is easy to learn and fairly multipurpose, but NGN's true strength is malleability; odds are, at some point, you will want to modify its behavior to suit your needs. The engine itself is under 100 lines long, and looks like this:
 
-    function cl.parse(str, lvars, isSubParse)
-        str = str .. "\n"
-        lvars = lvars or {}
-        while str:match("  ") do
-            str = str:gsub("  ", " ")
+        function ngn.tokenize(str)
+        str = str:gsub("%[#.-#%]", ""):gsub("##.-\n", "")
+        local t, r = "", ""
+        while #str > 0 do
+            for _, ct in ipairs(ngn.tokens) do
+                local s, e = str:find(ct[1])
+                if s == 1 then
+                    t = t .. str:sub(s, e):gsub(ct[1], ct[2])
+                    r = r .. ct[2]:gsub("%S?%%%d", "")
+                    str = str:sub(e, -1)
+                    break break
+                end
+            end
+            str = str:sub(2,-1)
         end
-        str = str:gsub("%[#.-#%]", "")
-        str = str:gsub("##.-\n", "")
-        local pos = 1
-        local p = true
-        while (pos < #str) and p do
-            if str:sub(pos, pos) == "\n" then
-                cl.CurrentLine = cl.CurrentLine + 1
-                cl.CurrentChar = 1
-            else
-                cl.CurrentChar = cl.CurrentChar + 1
-            end
-            local active = str:sub(pos, str:find("[^%w_]", pos) -1)
-            if not isSubParse then
-                cl.GLOBAL_POS = pos
-                cl.PRIMARY_POS = pos
-                cl.GLOBAL_SRC = str
-            else
-                cl.PRIMARY_POS = cl.GLOBAL_POS + pos
-            end
-            if str:sub(pos, pos):find("%s") then
-                pos = pos + 1
-            elseif str:sub(pos, pos) == "$" then
-                for i, v in pairs(cl.ops) do
-                    if str:find(v, pos) == pos then
-                        local opStr = trim(str:sub(pos, str:find(";", pos + 1)))
-                        cl.opProc[i](lvars, opStr:match(cl.ops[i]))
-                        pos = str:find(";", pos + 1) + 1
-                    end
-                end
-            elseif cl.key[active] and cl.proc[active] and str:find(cl.key[active], pos-1) == pos then
-                local b, e = str:find(cl.key[active], pos-1)
-                cl.proc[active](lvars or {}, str:match(cl.key[active], pos-1))
-                pos = pos + e - b
-            elseif cl.func[active] then
-                local argStr = (str:match("%b()", pos):sub(2, -2) .. ","):gsub(",%s+", ",")
-                local args = cl.getArgsFromString(argStr, lvars)
-                cl.func[active](lvars, unpack(args))
-                pos = str:find("%)%s-;", pos+1) + 1
-            else
-                local r, match = -1, ""
-                for i, v in pairs(cl.key) do
-                    local b, e = str:find(v, pos-1)
-                    if (b == pos) and e then
-                        if (cl.rank[i] or 0) > r then
-                            r = cl.rank[i]
-                            match = i
+        return t, r
+    end
+    
+    function ngn.compile(t, lvars)
+        local cs = ""
+        lvars = lvars or {}
+        while #t > 0 do
+            for _, r in ipairs(ngn.rules) do
+                local s, e = t:find(r[1])
+                if s == 1 then
+                    local d = {t:match(r[1])}
+                    cs = cs .. "{<" .. _ .. ">:"
+                    for i, v in ipairs(d) do 
+                        cs = cs .. "["
+                        if v:match("%b{}") == v then
+                            local comp = ngn.compile(v:sub(2,-2), lvars)
+                            comp = comp
+                                :gsub("%b[]",function(r)return "@OBR;"..r:sub(2,-2).."@CBR;" end)
+                                :gsub("%b{}",function(r)return "@OCB;"..r:sub(2,-2).."@CCB;" end)
+                            or comp
+                            cs = cs .. comp
+                        else
+                            cs = cs .. v
                         end
+                        cs = cs .. "];"
                     end
+                    cs = cs .. "};"
+                    t = t:sub(e, -1)
+                    break break
                 end
-                if r == -1 then
-                    -- clError("Unexpected symbol " .. active)
-                    pos = pos + 1
-                else
-                    --print("match")
-                    local b, e = str:find(cl.key[match], pos-1)
-                    if cl.proc[match] then cl.proc[match](lvars or {}, str:match(cl.key[match], pos-1)) end
-                    pos = pos + e - b
-                    match = true
+            end
+            t = t:sub(2,-1)
+        end
+        return cs
+    end
+    
+    function ngn.interpret(t, lvars)
+        lvars = lvars or {}
+        lvars.INTERP = true
+        while #t > 0 do
+            for _, r in ipairs(ngn.rules) do
+                local s, e = t:find(r[1])
+                if s == 1 then
+                    r[2](lvars, t:match(r[1]))
+                    t = t:sub(e, -1)
+                    break break
                 end
+            end
+            t = t:sub(2,-1)
+        end
+    end
+    
+    function ngn.run(t, lvars)
+        lvars = lvars or {}
+        for b in t:gmatch("%b{};") do
+            for r, a in b:gmatch("{(%b<>):(.-)};") do
+                local arg = {}
+                for ca in a:gmatch("(%b[]);") do
+                    table.insert(arg, ca:sub(2,-2))
+                end
+                ngn.rules[tonumber(r:sub(2,-2))][2](lvars, table.unpack(arg))
             end
         end
     end
-It relies on various other items in the `cl` table to dictate its top-level behavior - to modify the language syntax and rules, modify or add rules to `cl.key`, `cl.proc` and `cl.rank`. To modify the internal behavior of the language, you can modify the engine itself. The language is similar to a car - from the outside it looks simple but the engine itself seems much more complicated at first glance. However, also like a car engine, the code at the core of NGN is fairly simply designed, and can be easily modified by a reasonably experienced coder.
+It relies on various other items in the `ngn` table to dictate its top-level behavior - to modify the language syntax and rules, modify or add rules to `ngn.rules` and, if necessary, `ngn.tokens`. To modify the internal behavior of the language, you can modify the engine itself. The language is similar to a car - like most languages, it looks simple from the outside but the engine itself seems extremely complicated to a novice programmer. However, also like a car engine, the code at the core of NGN is fairly simply designed, and can be easily modified by a reasonably experienced coder.
